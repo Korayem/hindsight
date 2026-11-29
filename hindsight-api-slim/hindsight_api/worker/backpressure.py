@@ -89,23 +89,70 @@ def is_append_conflict(exc: BaseException) -> bool:
     return False
 
 
-#: Task types whose upstream 429s are deferred instead of failed. Knowledge ingest only: an LLM can answer
-#: 429 for a quota that is used up, which never clears, so a retain's or a reflect's 429 keeps failing as
-#: before. Shared by the engine (which passes such a 429 up) and the poller (which defers it); the engine
-#: used to test ``task_type == "knowledge_ingest"`` on its own, which could drift from the poller's set.
+#: Task types whose transient upstream 429s are deferred instead of failed. Knowledge ingest only:
+#: an LLM can answer 429 for a quota that is used up, which never clears, so a retain's or a
+#: reflect's 429 keeps failing as before. Paid embedding APIs also return 429 for exhausted
+#: spending caps / billing credits, so `is_billing_or_spend_cap_error` excludes those from
+#: deferral and the worker caps transient deferrals via HINDSIGHT_API_KB_INGEST_MAX_RATE_LIMIT_DEFERS
+#: (#7043). Shared by the engine (which passes such a 429 up) and the poller (which defers it);
+#: the engine used to test ``task_type == "knowledge_ingest"`` on its own, which could drift from
+#: the poller's set.
 RATE_LIMIT_DEFERRED_TASKS = frozenset({"knowledge_ingest"})
 
+# Unambiguous phrases returned with HTTP 429 when an account's spending cap or billing credits
+# are exhausted rather than a short-lived per-minute rate limit. Deferring these only keeps the
+# operation pending and pins queue-driven workers online until an operator raises the limit (#7043).
+_BILLING_OR_SPEND_CAP_MARKERS = (
+    "spending cap",
+    "spend cap",
+    "insufficient_quota",
+    "billing hard limit",
+    "credit balance is too low",
+    "out of credits",
+    "no credits remaining",
+)
 
-def is_upstream_rate_limit(exc: BaseException) -> bool:
-    """Is `exc` an upstream (an embedder, through its gateway) answering 429, "too many requests"?
 
-    Like a shedding store, it says nothing about the payload and clears as the upstream's load does —
-    but only after the call's own retries ran out, so the load lasted longer than they cover. Walks the
-    cause/context chain like the others; the status is read with `remote_retry.status_code_of`, which
-    knows the attribute each HTTP client keeps it on.
+def is_billing_or_spend_cap_error(exc: BaseException) -> bool:
+    """Is `exc` an HTTP 429 caused by an exhausted billing limit or spending cap?
+
+    Walks the `__cause__`/`__context__` chain: the HTTP 429 status and the provider's error body
+    may live on different links when wrapped. Only matches when an HTTP 429 status is present in
+    the chain so unrelated error text cannot be misclassified.
     """
     from ..engine.remote_retry import status_code_of
 
+    has_429 = False
+    has_marker = False
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if status_code_of(cur) == 429:
+            has_429 = True
+        lowered = str(cur).lower()
+        if any(marker in lowered for marker in _BILLING_OR_SPEND_CAP_MARKERS):
+            has_marker = True
+        if has_429 and has_marker:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def is_upstream_rate_limit(exc: BaseException) -> bool:
+    """Is `exc` an upstream (an embedder, through its gateway) answering a transient 429?
+
+    Like a shedding store, a transient 429 says nothing about the payload and clears as the
+    upstream's load does — but only after the call's own retries ran out, so the load lasted
+    longer than they cover. Non-transient billing/spend-cap 429s are excluded so they fail fast
+    instead of looping until the deferral cap (#7043). Walks the cause/context chain like the
+    others; the status is read with `remote_retry.status_code_of`, which knows the attribute each
+    HTTP client keeps it on.
+    """
+    from ..engine.remote_retry import status_code_of
+
+    if is_billing_or_spend_cap_error(exc):
+        return False
     seen: set[int] = set()
     cur: BaseException | None = exc
     while cur is not None and id(cur) not in seen:

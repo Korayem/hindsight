@@ -2477,6 +2477,261 @@ async def test_a_rate_limited_embedder_defers_the_batch_instead_of_failing_it(
     assert row["status"] == "pending" and row["retry_count"] == 1, row
 
 
+@pytest.mark.xdist_group("worker_tests")
+async def test_rate_limit_defers_cap_fails_operation_and_documents(
+    api_client, memory, kb, fake_embedder, counted, monkeypatch
+):
+    from hindsight_api.config import ENV_KB_INGEST_MAX_RATE_LIMIT_DEFERS, clear_config_cache
+    from hindsight_api.engine.aiohttp_session import UpstreamHTTPError
+    from hindsight_api.worker import WorkerPoller
+
+    monkeypatch.setenv(ENV_KB_INGEST_MAX_RATE_LIMIT_DEFERS, "2")
+    clear_config_cache()
+    try:
+        _, payloads = counted
+        items = [{"document_id": f"cap-{n}", "text": f"doc {n} about blue"} for n in range(2)]
+        r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": items, "async": True})
+        assert r.status_code == 202, r.text
+        parent_id = r.json()["operation_ids"][0]
+        child = payloads[0]
+        service = get_knowledge_service(memory)
+        await service.store.set_statuses(kb, [StatusUpdate(i["document_id"], "pending") for i in items])
+
+        async def tpm_429(_items):
+            raise UpstreamHTTPError(
+                429,
+                "Quota exceeded for metric: embed_content_paid_tier_tokens, limit: 1000000",
+                {},
+                "http://gateway/v1/embeddings",
+            )
+
+        monkeypatch.setattr(fake_embedder, "embed_documents", tpm_429)
+        poller = WorkerPoller(
+            backend=await memory._get_backend(),
+            worker_id="kb-worker",
+            executor=memory.execute_task,
+            on_wall_timeout=memory.on_task_wall_timeout,
+        )
+
+        # Deferrals #1 and #2 stay pending without spending retry_count.
+        for expected in (1, 2):
+            row = await _run_as_worker(memory, poller, child, retry_count=0)
+            assert row["status"] == "pending" and (row["retry_count"] or 0) == 0, row
+            assert row["result_metadata"]["rate_limit_defers"] == expected
+            docs = await service.store.get_documents(kb, [i["document_id"] for i in items])
+            assert {d.status for d in docs.values()} == {"pending"}
+
+        # Attempt 3 exceeds cap=2: child op, parent op, and documents all transition to 'failed'.
+        row = await _run_as_worker(memory, poller, child, retry_count=0)
+        assert row["status"] == "failed", row
+        assert (row["retry_count"] or 0) == 0, row
+
+        pool = await memory._get_pool()
+        child_row = await pool.fetchrow(
+            "SELECT status, error_message FROM async_operations WHERE operation_id = $1",
+            uuid.UUID(child["operation_id"]),
+        )
+        assert child_row["status"] == "failed"
+        assert f"{ENV_KB_INGEST_MAX_RATE_LIMIT_DEFERS}=2" in child_row["error_message"]
+
+        parent_row = await pool.fetchrow(
+            "SELECT status, error_message FROM async_operations WHERE operation_id = $1",
+            uuid.UUID(parent_id),
+        )
+        assert parent_row["status"] == "failed"
+        assert f"{ENV_KB_INGEST_MAX_RATE_LIMIT_DEFERS}=2" in parent_row["error_message"]
+
+        docs = await service.store.get_documents(kb, [i["document_id"] for i in items])
+        assert {d.status for d in docs.values()} == {"failed"}
+        for d in docs.values():
+            assert f"{ENV_KB_INGEST_MAX_RATE_LIMIT_DEFERS}=2" in (d.error or "")
+    finally:
+        clear_config_cache()
+
+
+async def test_terminal_ingest_cleanup_preserves_completed_and_replaced_documents(api_client, memory, kb, counted):
+    from hindsight_api.knowledge.service import fail_ingest_task_documents
+    from hindsight_api.knowledge.store import PassageStage
+
+    _, payloads = counted
+    ids = ["done", "failed", "replaced", "pending"]
+    r = await api_client.post(
+        f"{KB}/{kb}/ingest",
+        json={"items": [{"document_id": d, "text": "blue"} for d in ids], "async": True},
+    )
+    assert r.status_code == 202, r.text
+    task = payloads[0]
+    store = get_knowledge_service(memory).store
+    await store.set_statuses(kb, [StatusUpdate(d, "pending") for d in ids])
+    await store.set_statuses(kb, [StatusUpdate("done", "ready"), StatusUpdate("failed", "failed", "original error")])
+    rows = await store.get_documents(kb, ids)
+    await store.put_documents(kb, [replace(rows["replaced"], storage_key="new-upload")])
+    for d in ("pending", "replaced"):
+        key = "new-upload" if d == "replaced" else rows[d].storage_key
+        await store.stage_passages(kb, [PassageStage(d, _passages(0, "blue"), key)])
+
+    await fail_ingest_task_documents(memory, task, "deferral cap exhausted")
+
+    after = await store.get_documents(kb, ids)
+    assert after["done"].status == "ready"
+    assert (after["failed"].status, after["failed"].error) == ("failed", "original error")
+    assert (after["replaced"].status, after["replaced"].storage_key) == ("pending", "new-upload")
+    assert (after["pending"].status, after["pending"].error) == ("failed", "deferral cap exhausted")
+    pool = await memory._get_pool()
+    staged = await pool.fetch("SELECT document_id FROM kb_staged_passages WHERE bank_id = $1", kb)
+    assert [row["document_id"] for row in staged] == ["replaced"]
+
+
+@pytest.mark.xdist_group("worker_tests")
+async def test_transient_rate_limit_recovers_before_cap(api_client, memory, kb, fake_embedder, counted, monkeypatch):
+    from hindsight_api.config import ENV_KB_INGEST_MAX_RATE_LIMIT_DEFERS, clear_config_cache
+    from hindsight_api.engine.aiohttp_session import UpstreamHTTPError
+    from hindsight_api.worker import WorkerPoller
+
+    monkeypatch.setenv(ENV_KB_INGEST_MAX_RATE_LIMIT_DEFERS, "2")
+    clear_config_cache()
+    try:
+        _, payloads = counted
+        r = await api_client.post(
+            f"{KB}/{kb}/ingest", json={"items": [{"document_id": "rec-1", "text": "sunlit garden"}], "async": True}
+        )
+        assert r.status_code == 202, r.text
+        child = payloads[0]
+        service = get_knowledge_service(memory)
+        await service.store.set_statuses(kb, [StatusUpdate("rec-1", "pending")])
+
+        original_embed = fake_embedder.embed_documents
+        calls = 0
+
+        async def flaky(items_to_embed):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise UpstreamHTTPError(429, "Too Many Requests", {}, "http://gateway/v1/embeddings")
+            return await original_embed(items_to_embed)
+
+        monkeypatch.setattr(fake_embedder, "embed_documents", flaky)
+        poller = WorkerPoller(
+            backend=await memory._get_backend(),
+            worker_id="kb-worker",
+            executor=memory.execute_task,
+            on_wall_timeout=memory.on_task_wall_timeout,
+        )
+
+        row1 = await _run_as_worker(memory, poller, child, retry_count=0)
+        assert row1["status"] == "pending" and row1["result_metadata"]["rate_limit_defers"] == 1
+        assert (await service.store.get_documents(kb, ["rec-1"]))["rec-1"].status == "pending"
+
+        row2 = await _run_as_worker(memory, poller, child, retry_count=0)
+        assert row2["status"] == "completed", row2
+        assert (await service.store.get_documents(kb, ["rec-1"]))["rec-1"].status == "ready"
+    finally:
+        clear_config_cache()
+
+
+@pytest.mark.xdist_group("worker_tests")
+async def test_rate_limit_deferral_cap_zero_fails_immediately(
+    api_client, memory, kb, fake_embedder, counted, monkeypatch
+):
+    from hindsight_api.config import ENV_KB_INGEST_MAX_RATE_LIMIT_DEFERS, clear_config_cache
+    from hindsight_api.engine.aiohttp_session import UpstreamHTTPError
+    from hindsight_api.worker import WorkerPoller
+
+    monkeypatch.setenv(ENV_KB_INGEST_MAX_RATE_LIMIT_DEFERS, "0")
+    clear_config_cache()
+    try:
+        _, payloads = counted
+        r = await api_client.post(
+            f"{KB}/{kb}/ingest", json={"items": [{"document_id": "zero-1", "text": "hello"}], "async": True}
+        )
+        assert r.status_code == 202, r.text
+        child = payloads[0]
+        service = get_knowledge_service(memory)
+        await service.store.set_statuses(kb, [StatusUpdate("zero-1", "pending")])
+
+        async def busy(_items):
+            raise UpstreamHTTPError(429, "Too Many Requests", {}, "http://gateway/v1/embeddings")
+
+        monkeypatch.setattr(fake_embedder, "embed_documents", busy)
+        poller = WorkerPoller(
+            backend=await memory._get_backend(),
+            worker_id="kb-worker",
+            executor=memory.execute_task,
+            on_wall_timeout=memory.on_task_wall_timeout,
+        )
+
+        row = await _run_as_worker(memory, poller, child, retry_count=0)
+        assert row["status"] == "failed", row
+        assert (row["retry_count"] or 0) == 0, row
+        assert "rate_limit_defers" not in (row["result_metadata"] or {})
+        assert (await service.store.get_documents(kb, ["zero-1"]))["zero-1"].status == "failed"
+    finally:
+        clear_config_cache()
+
+
+@pytest.mark.xdist_group("worker_tests")
+async def test_spending_cap_429_fails_fast_without_deferring(
+    api_client, memory, kb, fake_embedder, counted, monkeypatch
+):
+    from hindsight_api.engine.aiohttp_session import UpstreamHTTPError
+    from hindsight_api.worker import WorkerPoller
+
+    _, payloads = counted
+    r = await api_client.post(
+        f"{KB}/{kb}/ingest", json={"items": [{"document_id": "spend-1", "text": "hello"}], "async": True}
+    )
+    assert r.status_code == 202, r.text
+    parent_id = r.json()["operation_ids"][0]
+    child = payloads[0]
+    service = get_knowledge_service(memory)
+    await service.store.set_statuses(kb, [StatusUpdate("spend-1", "pending")])
+
+    async def spend_cap(_items):
+        raise UpstreamHTTPError(
+            429,
+            "RESOURCE_EXHAUSTED: Your project has exceeded its monthly spending cap. "
+            "Please go to AI Studio at https://ai.studio/spend to manage your project spend cap.",
+            {},
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2:batchEmbedContents",
+        )
+
+    monkeypatch.setattr(fake_embedder, "embed_documents", spend_cap)
+    poller = WorkerPoller(
+        backend=await memory._get_backend(),
+        worker_id="kb-worker",
+        executor=memory.execute_task,
+        on_wall_timeout=memory.on_task_wall_timeout,
+    )
+
+    row = await _run_as_worker(memory, poller, child, retry_count=0)
+    assert row["status"] == "failed", row
+    assert (row["retry_count"] or 0) == 0, row
+    assert "rate_limit_defers" not in (row["result_metadata"] or {})
+
+    pool = await memory._get_pool()
+    parent_row = await pool.fetchrow(
+        "SELECT status FROM async_operations WHERE operation_id = $1",
+        uuid.UUID(parent_id),
+    )
+    assert parent_row["status"] == "failed"
+    assert (await service.store.get_documents(kb, ["spend-1"]))["spend-1"].status == "failed"
+
+
+async def test_sync_ingest_marks_document_failed_on_429(api_client, memory, kb, fake_embedder, monkeypatch):
+    from hindsight_api.engine.aiohttp_session import UpstreamHTTPError
+
+    async def busy(_items):
+        raise UpstreamHTTPError(429, "Too Many Requests", {}, "http://gateway/v1/embeddings")
+
+    monkeypatch.setattr(fake_embedder, "embed_documents", busy)
+    r = await api_client.post(
+        f"{KB}/{kb}/ingest", json={"items": [{"document_id": "sync-429", "text": "hello"}], "async": False}
+    )
+    assert r.status_code >= 500
+    service = get_knowledge_service(memory)
+    assert (await service.store.get_documents(kb, ["sync-429"]))["sync-429"].status == "failed"
+
+
 async def test_a_store_shedding_an_upload_answers_503_with_retry_after(api_client, memory, kb, monkeypatch):
     from hindsight_api.engine.memories.base import StoreWriteUnavailable
 

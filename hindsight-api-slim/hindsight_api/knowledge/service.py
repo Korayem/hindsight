@@ -1415,6 +1415,7 @@ class KnowledgeService:
         work: list[_Work],
         *,
         retries_left: bool = False,
+        can_defer: bool = False,
         depth: int = 0,
         caller: dict[str, Any] | None = None,
     ) -> None:
@@ -1426,7 +1427,9 @@ class KnowledgeService:
         async with _timing.retain_timing(
             op="knowledge_ingest", bank_id=bank_id, store=type(self.store).__name__, documents=len(work)
         ):
-            await self._process_batch(bank_id, work, retries_left=retries_left, depth=depth, caller=caller)
+            await self._process_batch(
+                bank_id, work, retries_left=retries_left, can_defer=can_defer, depth=depth, caller=caller
+            )
 
     async def _process_batch(
         self,
@@ -1434,6 +1437,7 @@ class KnowledgeService:
         work: list[_Work],
         *,
         retries_left: bool = False,
+        can_defer: bool = False,
         depth: int = 0,
         caller: dict[str, Any] | None = None,
     ) -> None:
@@ -1745,15 +1749,23 @@ class KnowledgeService:
             pending = [d for d in docs if d.work.document_id not in committed]
             for d in pending:
                 await self._delete_keys(d.media_keys)
-            # An embedder still rate-limiting is deferred by the worker, not failed (worker/backpressure.py),
-            # so its documents stay on their way whatever the retries left.
-            from ..worker.backpressure import is_store_backpressure, is_upstream_rate_limit
+            # A transient 429 or shedding store is deferred by the worker (worker/backpressure.py)
+            # up to its cap; if deferral is exhausted, the poller notifies on_task_wall_timeout
+            # which transitions uncommitted documents to 'failed' (#7043).
+            from ..worker.backpressure import (
+                is_billing_or_spend_cap_error,
+                is_store_backpressure,
+                is_upstream_rate_limit,
+            )
 
-            # A ValueError is permanent (the engine marks the operation failed without a retry, e.g. a
-            # write at another vector size than the bank's): left pending, its documents would wait for
-            # a retry that never comes.
-            permanent = isinstance(exc, ValueError)
-            on_its_way = not permanent and (retries_left or is_upstream_rate_limit(exc) or is_store_backpressure(exc))
+            # A ValueError or billing/spending-cap 429 is permanent (the engine marks the operation
+            # failed without a retry or deferral): left pending, its documents would wait forever.
+            permanent = isinstance(exc, ValueError) or is_billing_or_spend_cap_error(exc)
+            will_defer = can_defer and (
+                (is_upstream_rate_limit(exc) and get_config().kb_ingest_max_rate_limit_defers > 0)
+                or is_store_backpressure(exc)
+            )
+            on_its_way = not permanent and (retries_left or will_defer)
             status: DocumentStatus = "pending" if on_its_way else "failed"
             note = f"retrying after: {exc!r}" if on_its_way else repr(exc)
             await self.store.set_statuses(
@@ -2766,7 +2778,36 @@ async def run_ingest_task(engine: MemoryEngine, task: dict[str, Any]) -> None:
         task["bank_id"],
         [_Work.from_payload(d) for d in task["documents"]],
         retries_left=retries_left,
+        can_defer=True,
         depth=task.get("depth", 0),
         # The files a strategy splits these into are queued on behalf of the same caller.
         caller={k: task[k] for k in ("_tenant_id", "_api_key_id") if task.get(k)},
     )
+
+
+async def fail_ingest_task_documents(engine: MemoryEngine, task: dict[str, Any], error_message: str) -> None:
+    """Mark still-uncommitted documents of a ``knowledge_ingest`` task as ``failed``.
+
+    Called when the poller or engine terminates the operation without ``_process_batch``
+    having transitioned its documents to ``failed`` (e.g. rate-limit or store-backpressure
+    deferrals exhausted, or a permanent error raised before entering the batch loop such as
+    during the embedder dimension probe). Already-``ready`` documents, already-``failed``
+    documents (which keep their own per-document error), and documents replaced by a newer
+    upload (different ``storage_key``) are left untouched (#7043).
+    """
+    bank_id = task.get("bank_id")
+    raw_docs = task.get("documents") or []
+    if not bank_id or not raw_docs:
+        return
+    work = [_Work.from_payload(d) for d in raw_docs]
+    service = get_knowledge_service(engine)
+    rows = await service.store.get_documents(bank_id, [w.document_id for w in work])
+    updates = [
+        StatusUpdate(w.document_id, "failed", error_message[:2000], w.storage_key)
+        for w in work
+        if (row := rows.get(w.document_id)) is not None
+        and row.storage_key == w.storage_key
+        and row.status not in ("ready", "failed")
+    ]
+    if updates:
+        await service.store.set_statuses(bank_id, updates)

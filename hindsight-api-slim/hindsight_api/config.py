@@ -1050,6 +1050,7 @@ ENV_KB_KEYWORD_WEIGHT = "HINDSIGHT_API_KB_KEYWORD_WEIGHT"
 ENV_KB_TEXT_PASSAGE_TOKENS = "HINDSIGHT_API_KB_TEXT_PASSAGE_TOKENS"
 ENV_KB_INGEST_CHILD_BYTES = "HINDSIGHT_API_KB_INGEST_CHILD_BYTES"
 ENV_KB_INGEST_MEMORY_BUDGET_MB = "HINDSIGHT_API_KB_INGEST_MEMORY_BUDGET_MB"
+ENV_KB_INGEST_MAX_RATE_LIMIT_DEFERS = "HINDSIGHT_API_KB_INGEST_MAX_RATE_LIMIT_DEFERS"
 ENV_KB_STORE_EXTENSION = "HINDSIGHT_API_KB_STORE_EXTENSION"
 # Knowledge-bank ingestion strategies (knowledge/ingest_strategy.py): named mappings of file types to
 # the extension that pre-processes them (JSON, {name: {file_type: {"extension": "module:Class",
@@ -2191,6 +2192,13 @@ DEFAULT_KB_INGEST_CHILD_BYTES = 1024 * 1024
 # document is always held whole (its passages are replaced in one write), so a single document over the
 # budget still goes through. Budget for WORKER_MAX_SLOTS concurrent batches. 0 turns it off.
 DEFAULT_KB_INGEST_MEMORY_BUDGET_MB = 128
+# How many times the worker may defer a knowledge_ingest task after its embedder keeps answering
+# HTTP 429 before failing the operation and its uncommitted documents (#7043). Uncommitted documents
+# restart from passage 0 on each deferral, so leaving rate-limit deferrals uncapped re-embeds the
+# same document on a paid API every ~5 minutes until the account's spending cap is exhausted.
+# 10 deferrals covers ~33 minutes of jittered exponential backoff (15s..300s) for transient bursts;
+# 0 disables rate-limit deferral and fails on the first 429 that outlasts the embedder's own retries.
+DEFAULT_KB_INGEST_MAX_RATE_LIMIT_DEFERS = 10
 DEFAULT_ENABLE_FILE_UPLOAD_API = True  # Enable file upload endpoint
 DEFAULT_FILE_DELETE_AFTER_RETAIN = True  # Delete file bytes after retain (saves storage)
 DEFAULT_STORE_DOCUMENT_TEXT = True  # Persist raw source text in documents.original_text / chunks.chunk_text
@@ -4525,6 +4533,7 @@ class HindsightConfig:
     kb_text_passage_tokens: int = DEFAULT_KB_TEXT_PASSAGE_TOKENS
     kb_ingest_child_bytes: int = DEFAULT_KB_INGEST_CHILD_BYTES
     kb_ingest_memory_budget_mb: int = DEFAULT_KB_INGEST_MEMORY_BUDGET_MB
+    kb_ingest_max_rate_limit_defers: int = DEFAULT_KB_INGEST_MAX_RATE_LIMIT_DEFERS
     kb_store_extension: str | None = None
     kb_ingest_strategies: dict | None = None
     kb_ingest_default_strategy: str | None = None
@@ -6085,6 +6094,11 @@ class HindsightConfig:
             kb_ingest_child_bytes=int(os.getenv(ENV_KB_INGEST_CHILD_BYTES, str(DEFAULT_KB_INGEST_CHILD_BYTES))),
             kb_ingest_memory_budget_mb=int(
                 os.getenv(ENV_KB_INGEST_MEMORY_BUDGET_MB, str(DEFAULT_KB_INGEST_MEMORY_BUDGET_MB))
+            ),
+            kb_ingest_max_rate_limit_defers=_parse_non_negative_int(
+                ENV_KB_INGEST_MAX_RATE_LIMIT_DEFERS,
+                os.getenv(ENV_KB_INGEST_MAX_RATE_LIMIT_DEFERS),
+                DEFAULT_KB_INGEST_MAX_RATE_LIMIT_DEFERS,
             ),
             kb_store_extension=os.getenv(ENV_KB_STORE_EXTENSION) or None,
             kb_ingest_strategies=_parse_ingest_strategies(os.getenv(ENV_KB_INGEST_STRATEGIES)),

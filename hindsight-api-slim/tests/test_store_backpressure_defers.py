@@ -127,6 +127,100 @@ def test_an_upstream_429_is_recognised_through_wrapping_and_nothing_else_is():
     assert not is_upstream_rate_limit(ValueError("429 in a message is not a status"))
 
 
+def test_billing_or_spend_cap_429_is_excluded_from_rate_limit_deferral():
+    from hindsight_api.engine.aiohttp_session import UpstreamHTTPError
+    from hindsight_api.worker.backpressure import is_billing_or_spend_cap_error, is_upstream_rate_limit
+
+    spend_cap = UpstreamHTTPError(
+        429,
+        "RESOURCE_EXHAUSTED: Your project has exceeded its monthly spending cap. "
+        "Please go to AI Studio at https://ai.studio/spend to manage your project spend cap.",
+        {},
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2:batchEmbedContents",
+    )
+    assert is_billing_or_spend_cap_error(spend_cap)
+    assert not is_upstream_rate_limit(spend_cap)
+
+    insufficient_quota = UpstreamHTTPError(
+        429,
+        '{"error": {"code": "insufficient_quota", "message": "You exceeded your current quota"}}',
+        {},
+        "https://api.openai.com/v1/embeddings",
+    )
+    assert is_billing_or_spend_cap_error(insufficient_quota)
+    assert not is_upstream_rate_limit(insufficient_quota)
+
+    # Wrapped error where the 429 status is on the inner link and message is propagated.
+    try:
+        try:
+            raise spend_cap
+        except Exception as inner:
+            raise RuntimeError("embed round failed") from inner
+    except Exception as wrapped:
+        assert is_billing_or_spend_cap_error(wrapped)
+        assert not is_upstream_rate_limit(wrapped)
+
+    # Transient per-minute TPM quota 429 must still be treated as a transient rate limit.
+    tpm_limit = UpstreamHTTPError(
+        429,
+        "RESOURCE_EXHAUSTED: Quota exceeded for metric: "
+        "generativelanguage.googleapis.com/embed_content_paid_tier_tokens, limit: 1000000, "
+        "model: gemini-embedding-2, description: Embed content tokens per minute limit exceeded on Tier 1.",
+        {},
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2:batchEmbedContents",
+    )
+    assert not is_billing_or_spend_cap_error(tpm_limit)
+    assert is_upstream_rate_limit(tpm_limit)
+
+    # Non-429 containing spend-cap prose must not be classified as a billing 429.
+    non_429 = UpstreamHTTPError(500, "monthly spending cap check failed", {}, "http://gateway/v1/embeddings")
+    assert not is_billing_or_spend_cap_error(non_429)
+    assert not is_billing_or_spend_cap_error(ValueError("spending cap"))
+
+
+def test_billing_classifier_handles_split_context_and_cycles():
+    from hindsight_api.engine.aiohttp_session import UpstreamHTTPError
+    from hindsight_api.worker.backpressure import is_billing_or_spend_cap_error, is_upstream_rate_limit
+
+    # A wrapper can carry the billing body while the HTTP client carries only the status.
+    inner = UpstreamHTTPError(429, "Too Many Requests", {}, "http://gateway/v1/embeddings")
+    outer = RuntimeError("monthly spending cap exceeded")
+    outer.__context__ = inner
+    inner.__context__ = outer
+    assert is_billing_or_spend_cap_error(outer)
+    assert not is_upstream_rate_limit(outer)
+
+    transient = UpstreamHTTPError(429, "Too Many Requests", {}, "http://gateway/v1/embeddings")
+    transient.__context__ = transient
+    assert not is_billing_or_spend_cap_error(transient)
+    assert is_upstream_rate_limit(transient)
+
+
+def test_kb_ingest_max_rate_limit_defers_config_parsing(monkeypatch):
+    from hindsight_api.config import (
+        DEFAULT_KB_INGEST_MAX_RATE_LIMIT_DEFERS,
+        ENV_KB_INGEST_MAX_RATE_LIMIT_DEFERS,
+        HindsightConfig,
+    )
+
+    monkeypatch.delenv(ENV_KB_INGEST_MAX_RATE_LIMIT_DEFERS, raising=False)
+    assert HindsightConfig.from_env().kb_ingest_max_rate_limit_defers == DEFAULT_KB_INGEST_MAX_RATE_LIMIT_DEFERS
+
+    monkeypatch.setenv(ENV_KB_INGEST_MAX_RATE_LIMIT_DEFERS, "3")
+    assert HindsightConfig.from_env().kb_ingest_max_rate_limit_defers == 3
+
+    monkeypatch.setenv(ENV_KB_INGEST_MAX_RATE_LIMIT_DEFERS, "0")
+    assert HindsightConfig.from_env().kb_ingest_max_rate_limit_defers == 0
+
+    monkeypatch.setenv(ENV_KB_INGEST_MAX_RATE_LIMIT_DEFERS, "-1")
+    with pytest.raises(ValueError, match=">= 0"):
+        HindsightConfig.from_env()
+
+    monkeypatch.setenv(ENV_KB_INGEST_MAX_RATE_LIMIT_DEFERS, "not-a-number")
+    with pytest.raises(ValueError, match="must be an integer"):
+        HindsightConfig.from_env()
+
+
 # --- the engine hands a shed to the poller untouched (#6528) ----------------------------------
 
 

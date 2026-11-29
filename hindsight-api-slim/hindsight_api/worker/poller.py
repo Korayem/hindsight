@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..config import (
     ENV_CONSOLIDATION_WALL_TIMEOUT,
+    ENV_KB_INGEST_MAX_RATE_LIMIT_DEFERS,
     ENV_REFLECT_WALL_TIMEOUT,
     ENV_RETAIN_WALL_TIMEOUT,
     get_config,
@@ -54,6 +55,14 @@ def _backpressure_defer_seconds() -> int:
     return get_config().backpressure_defer_seconds
 
 
+def _kb_ingest_max_rate_limit_defers() -> int:
+    """Maximum rate-limit deferrals allowed for a knowledge_ingest task before failing.
+
+    Resolved per call for the same reason as ``_backpressure_defer_seconds``.
+    """
+    return get_config().kb_ingest_max_rate_limit_defers
+
+
 from .background import mark_background_task
 from .stage import StageHolder, bind_holder
 
@@ -68,8 +77,9 @@ _APPEND_CONFLICT_DEFER_COUNT_KEY = "append_conflict_defers"
 # How a knowledge ingest whose embedder kept answering 429 backs off. Reaching the worker means the
 # embedder's own retries (a minute of them) ran out, so the first redo waits longer than an append's,
 # and doubles (jittered, so the batches that hit it together do not come back together) up to the
-# same ceiling. Uncapped in count for the append's reason: an old pending operation with a rising
-# count is recoverable, a failed one loses the documents.
+# same ceiling. Previously uncapped in count, which caused a large uncommitted document that tripped
+# a paid API's per-minute limit to re-embed from passage 0 every ~5 minutes until the account's
+# spending cap was exhausted (#7043). Now capped by HINDSIGHT_API_KB_INGEST_MAX_RATE_LIMIT_DEFERS.
 _RATE_LIMIT_DEFER_BASE_SECONDS = 15.0
 _RATE_LIMIT_DEFER_COUNT_KEY = "rate_limit_defers"
 
@@ -1420,27 +1430,42 @@ class WorkerPoller:
             # An embedder still answering 429 after its own retries is the same shape of answer for a
             # knowledge ingest: "not now". Failing it is what lost whole PDFs on a busy gateway; the
             # batch commits nothing on a transient error, and a document it committed before is
-            # skipped on the redo, so deferring is safe.
+            # skipped on the redo, so deferring is safe — up to a cap. Leaving it uncapped caused
+            # large uncommitted documents to restart from passage 0 every ~5 minutes, burning paid
+            # embedding budget until the spending cap was exhausted (#7043).
+            rate_limit_exhausted = ""
             if task_type in RATE_LIMIT_DEFERRED_TASKS and is_upstream_rate_limit(e):
+                max_defers = _kb_ingest_max_rate_limit_defers()
                 defers = await self._defer_count(task, _RATE_LIMIT_DEFER_COUNT_KEY) + 1
-                retry_at = datetime.now(timezone.utc) + timedelta(
-                    seconds=_append_conflict_defer_seconds(defers, _RATE_LIMIT_DEFER_BASE_SECONDS)
-                )
-                logger.warning(
-                    "Task %s deferred until %s: upstream rate limit (deferral #%d, bank=%s): %s",
-                    task.operation_id,
-                    retry_at,
-                    defers,
-                    bank_id,
-                    str(e)[:200],
-                )
-                await self._defer_all(
-                    task,
-                    retry_at,
-                    f"upstream rate limit (deferral #{defers}): {str(e)[:400]}",
-                    {_RATE_LIMIT_DEFER_COUNT_KEY: defers},
-                )
-                return
+                if defers <= max_defers:
+                    retry_at = datetime.now(timezone.utc) + timedelta(
+                        seconds=_append_conflict_defer_seconds(defers, _RATE_LIMIT_DEFER_BASE_SECONDS)
+                    )
+                    logger.warning(
+                        "Task %s deferred until %s: upstream rate limit (deferral #%d/%d, bank=%s): %s",
+                        task.operation_id,
+                        retry_at,
+                        defers,
+                        max_defers,
+                        bank_id,
+                        str(e)[:200],
+                    )
+                    reason = f"upstream rate limit (deferral #{defers}/{max_defers}): {str(e)[:400]}"
+                    metadata = {_RATE_LIMIT_DEFER_COUNT_KEY: defers}
+                    await self._write_terminal(
+                        task, "deferred", lambda: self._defer_all(task, retry_at, reason, metadata)
+                    )
+                    return
+                if max_defers == 0:
+                    rate_limit_exhausted = (
+                        "upstream embedder rate-limited this ingest and rate-limit deferral is disabled "
+                        f"({ENV_KB_INGEST_MAX_RATE_LIMIT_DEFERS}=0). Last error: "
+                    )
+                else:
+                    rate_limit_exhausted = (
+                        f"upstream embedder kept rate-limiting this ingest: deferred {max_defers} time(s) "
+                        f"({ENV_KB_INGEST_MAX_RATE_LIMIT_DEFERS}={max_defers}) and still returned HTTP 429. Last error: "
+                    )
             # An append that lost its race is the same shape of answer: "the document moved, read
             # it again". Nothing was written — the precondition rejects the write whole — so the
             # redo is always safe, and failing it here is what drops the turn the append carried
@@ -1474,16 +1499,22 @@ class WorkerPoller:
                 return
             # exc_info rather than print_exc(): the stderr copy carries no task id
             # and is the first thing lost to log rotation (issue #3218).
-            error_message = stuck_store + format_task_error(e)
+            error_message = (stuck_store or rate_limit_exhausted) + format_task_error(e)
             logger.error(f"Task {task.operation_id} failed: {error_message}", exc_info=True)
             await self._write_terminal(task, "failed", lambda: self._mark_all_failed(task, error_message))
             terminal_success = False
             if stuck_store:
                 # The engine re-raised the shed untouched, so none of its failure handling ran: no
-                # consolidation webhook, no failed-refresh record. This hook is the one that fires
-                # them for a failure the engine never saw. `.backoff` marks it a temporary failure,
-                # so a refresh is recorded as failed without pausing its automatic triggers.
+                # consolidation webhook, no failed-refresh record, no failed KB document cleanup.
+                # This hook is the one that fires them for a failure the engine never saw.
+                # `.backoff` marks it a temporary failure, so a refresh is recorded as failed
+                # without pausing its automatic triggers.
                 await self._notify_wall_timeout(task, error_message, "store_backpressure.backoff")
+            elif rate_limit_exhausted:
+                # The engine re-raised the 429 untouched for deferral; now that the deferral cap
+                # is exhausted, notify the engine so uncommitted KB documents transition cleanly
+                # to 'failed' instead of staying stranded 'pending' (#7043).
+                await self._notify_wall_timeout(task, error_message, "rate_limit.backoff")
         else:
             # Outside the except clauses on purpose: the work already ran, so a
             # failing 'completed' write must never be turned into 'failed'.

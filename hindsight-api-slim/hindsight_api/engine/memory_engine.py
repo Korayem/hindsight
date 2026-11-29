@@ -105,7 +105,12 @@ from ..metrics import get_metrics_collector
 from ..schema_context import _current_bank_id, _current_schema, get_current_schema
 from ..tracing import create_operation_span, extract_task_trace_context, inject_task_trace_context
 from ..utils import mask_network_location
-from ..worker.backpressure import RATE_LIMIT_DEFERRED_TASKS, is_store_backpressure, is_upstream_rate_limit
+from ..worker.backpressure import (
+    RATE_LIMIT_DEFERRED_TASKS,
+    is_billing_or_spend_cap_error,
+    is_store_backpressure,
+    is_upstream_rate_limit,
+)
 from ..worker.exceptions import DeferOperation, RetryTaskAt, format_task_error
 from ..worker.stage import set_stage
 from .audit import AuditLogger, audit_context
@@ -5416,12 +5421,17 @@ class MemoryEngine(MemoryEngineInterface):
                 error_traceback = traceback.format_exc()
 
                 if task_type == "file_convert_retain" or (
-                    task_type == "knowledge_ingest" and isinstance(e, ValueError)
+                    task_type == "knowledge_ingest" and (isinstance(e, ValueError) or is_billing_or_spend_cap_error(e))
                 ):
                     # Non-retryable: mark as failed immediately.
                     # Conversion failures won't improve on retry (missing OCR, corrupted file, etc.),
-                    # and neither does a knowledge file that cannot be split (MediaError is a ValueError).
+                    # neither does a knowledge file that cannot be split (MediaError is a ValueError),
+                    # and a billing/spending-cap 429 won't clear on backoff (#7043).
                     logger.error(f"Not retrying task {task_type} (non-retryable), marking as failed")
+                    if task_type == "knowledge_ingest":
+                        from ..knowledge.service import fail_ingest_task_documents
+
+                        await fail_ingest_task_documents(self, task_dict, error_message)
                     if operation_id:
                         await self._mark_operation_failed(operation_id, error_message, error_traceback)
                 elif _is_non_retryable_task_error(e):
@@ -5429,6 +5439,10 @@ class MemoryEngine(MemoryEngineInterface):
                     # invalid embedding dimensions, etc.) will not succeed by rerunning
                     # the same payload. Retrying just burns worker capacity.
                     logger.error(f"Not retrying task {task_type} (deterministic failure): {type(e).__name__}")
+                    if task_type == "knowledge_ingest":
+                        from ..knowledge.service import fail_ingest_task_documents
+
+                        await fail_ingest_task_documents(self, task_dict, error_message)
                     if task_type == "refresh_mental_model" and operation_id:
                         await self._fire_mental_model_refresh_failed_webhook(task_dict, e, error_message, schema)
                     if task_type == "consolidation" and operation_id:
@@ -5534,7 +5548,20 @@ class MemoryEngine(MemoryEngineInterface):
         already declines to pause on, so it is recorded without pausing (#5561).
         The same holds while queued for an LLM permit (``.queued``): the time ran out
         waiting for capacity other tasks held, not on this prompt (#6140).
+
+        A ``knowledge_ingest`` task terminated by the poller (e.g. rate-limit or
+        store-backpressure deferrals exhausted) marks its uncommitted documents
+        ``failed`` here so they are not stranded ``pending`` (#7043).
         """
+        if task_dict.get("type") == "knowledge_ingest":
+            from ..knowledge.service import fail_ingest_task_documents
+
+            token = _current_schema.set(schema)
+            try:
+                await fail_ingest_task_documents(self, task_dict, error_message)
+            finally:
+                _current_schema.reset(token)
+            return
         if task_dict.get("type") == "refresh_mental_model":
             token = _current_schema.set(schema)
             try:

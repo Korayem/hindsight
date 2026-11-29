@@ -2758,6 +2758,7 @@ A file over a limit fails with the limit's name in its error, and its stored cop
 | `HINDSIGHT_API_KB_KEYWORD_WEIGHT` | Search: weight of the keyword match, fused in for a query with a word rare enough in the bank. | `0.2` |
 | `HINDSIGHT_API_KB_INGEST_CHILD_BYTES` | An async ingest is split into worker tasks of about this many bytes of files, so a big upload spreads across workers. | `1048576` |
 | `HINDSIGHT_API_KB_INGEST_MEMORY_BUDGET_MB` | Memory one ingest batch may hold before it commits what it has. `0` turns it off. | `128` |
+| `HINDSIGHT_API_KB_INGEST_MAX_RATE_LIMIT_DEFERS` | Maximum times the worker defers a `knowledge_ingest` task after its embedder keeps answering HTTP 429 before failing the operation and its uncommitted documents. Uncommitted documents restart from passage 0 on each deferral, so capping deferrals bounds re-embedding spend on paid APIs. `0` disables rate-limit deferral (fails on the first 429 that escapes the embedder's own retries). Billing/spending-cap 429s fail immediately without deferring. | `10` |
 | `HINDSIGHT_API_KB_INGEST_STRATEGIES` | Named ingest strategies, as JSON: `{name: {file_type: {"extension": "module:Class", "settings": {...}}}}`, the extension that pre-processes each file type. | - |
 | `HINDSIGHT_API_KB_INGEST_DEFAULT_STRATEGY` | The strategy an ingest uses unless its item names another. | - |
 | `HINDSIGHT_API_KB_STORE_EXTENSION` | Where documents and passages live: `module.path:ClassName` of a `KnowledgeStore`. Unset uses PostgreSQL. | - |
